@@ -1,11 +1,12 @@
-// ULTIMATE COMPLETE GRAPHQL SAMPLER - ENHANCED EDITION
-// All Features + HTML Reports + Percentiles + Retry Logic + Live Dashboard
-// =========================================================================
+// PRODUCTION-GRADE GRAPHQL SAMPLER
+// Built with Go's superpowers to destroy JMeter
+// ================================================
 
 package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -18,17 +19,20 @@ import (
 	"sync/atomic"
 	"time"
 	
+	"golang.org/x/time/rate"
 	"gopkg.in/yaml.v2"
 )
 
-// Define Assertion as a named type
+// ============================================================================
+// CONFIGURATION
+// ============================================================================
+
 type Assertion struct {
 	Path     string      `yaml:"path"`
 	Expected interface{} `yaml:"expected"`
 	Contains string      `yaml:"contains"`
 }
 
-// Enhanced Configuration
 type TestConfig struct {
 	TestName    string `yaml:"test_name"`
 	Description string `yaml:"description"`
@@ -48,6 +52,37 @@ type TestConfig struct {
 		DelayBetweenTests int `yaml:"delay_between_tests"`
 	} `yaml:"load"`
 	
+	Connection struct {
+		MaxIdleConns        int  `yaml:"max_idle_conns"`
+		MaxIdleConnsPerHost int  `yaml:"max_idle_conns_per_host"`
+		IdleConnTimeout     int  `yaml:"idle_conn_timeout"`
+		HTTP2Enabled        bool `yaml:"http2_enabled"`
+		RequestTimeout      int  `yaml:"request_timeout"`
+		KeepAlive           int  `yaml:"keep_alive"`
+	} `yaml:"connection"`
+	
+	RateLimit struct {
+		Enabled        bool    `yaml:"enabled"`
+		RequestsPerSec float64 `yaml:"requests_per_sec"`
+		Burst          int     `yaml:"burst"`
+	} `yaml:"rate_limit"`
+	
+	CircuitBreaker struct {
+		Enabled           bool    `yaml:"enabled"`
+		FailureThreshold  int     `yaml:"failure_threshold"`
+		SuccessThreshold  int     `yaml:"success_threshold"`
+		Timeout           int     `yaml:"timeout_seconds"`
+		MaxFailureRate    float64 `yaml:"max_failure_rate"`
+	} `yaml:"circuit_breaker"`
+	
+	GraphQL struct {
+		ValidateSchema       bool   `yaml:"validate_schema"`
+		IntrospectionURL     string `yaml:"introspection_url"`
+		AnalyzeComplexity    bool   `yaml:"analyze_complexity"`
+		MaxComplexity        int    `yaml:"max_complexity"`
+		UsePersistedQueries  bool   `yaml:"use_persisted_queries"`
+	} `yaml:"graphql"`
+	
 	Thresholds struct {
 		MaxResponseTime string  `yaml:"max_response_time"`
 		MinSuccessRate  float64 `yaml:"min_success_rate"`
@@ -64,15 +99,15 @@ type TestConfig struct {
 	Assertions []Assertion `yaml:"assertions"`
 	
 	Reporting struct {
-		ShowProgress   bool   `yaml:"show_progress"`
-		SaveResults    bool   `yaml:"save_results"`
-		ResultsFile    string `yaml:"results_file"`
-		GenerateHTML   bool   `yaml:"generate_html"`
-		HTMLReportFile string `yaml:"html_report_file"`
-		ShowCharts     bool   `yaml:"show_charts"`
-		ChartWidth     int    `yaml:"chart_width"`
-		ShowPercentiles bool  `yaml:"show_percentiles"`
-		LiveDashboard   bool  `yaml:"live_dashboard"`
+		ShowProgress    bool   `yaml:"show_progress"`
+		SaveResults     bool   `yaml:"save_results"`
+		ResultsFile     string `yaml:"results_file"`
+		GenerateHTML    bool   `yaml:"generate_html"`
+		HTMLReportFile  string `yaml:"html_report_file"`
+		ShowCharts      bool   `yaml:"show_charts"`
+		ChartWidth      int    `yaml:"chart_width"`
+		ShowPercentiles bool   `yaml:"show_percentiles"`
+		LiveDashboard   bool   `yaml:"live_dashboard"`
 	} `yaml:"reporting"`
 }
 
@@ -90,16 +125,305 @@ type TestResult struct {
 	AssertionErrors  []string               `json:"assertion_errors"`
 	ResponseData     map[string]interface{} `json:"response_data"`
 	Attempts         int                    `json:"attempts"`
+	QueryComplexity  int                    `json:"query_complexity"`
 }
 
-// Live Progress Tracker
+// ============================================================================
+// CIRCUIT BREAKER
+// ============================================================================
+
+type CircuitBreaker struct {
+	config          TestConfig
+	failures        int64
+	successes       int64
+	state           string
+	lastFailureTime time.Time
+	mu              sync.RWMutex
+}
+
+func NewCircuitBreaker(config TestConfig) *CircuitBreaker {
+	return &CircuitBreaker{
+		config: config,
+		state:  "closed",
+	}
+}
+
+func (cb *CircuitBreaker) Call(fn func() error) error {
+	if !cb.config.CircuitBreaker.Enabled {
+		return fn()
+	}
+	
+	cb.mu.RLock()
+	state := cb.state
+	cb.mu.RUnlock()
+	
+	if state == "open" {
+		timeout := time.Duration(cb.config.CircuitBreaker.Timeout) * time.Second
+		if time.Since(cb.lastFailureTime) > timeout {
+			cb.mu.Lock()
+			cb.state = "half-open"
+			cb.mu.Unlock()
+		} else {
+			return fmt.Errorf("circuit breaker is OPEN - too many failures")
+		}
+	}
+	
+	err := fn()
+	
+	if err != nil {
+		cb.recordFailure()
+	} else {
+		cb.recordSuccess()
+	}
+	
+	return err
+}
+
+func (cb *CircuitBreaker) recordFailure() {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	
+	cb.failures++
+	cb.lastFailureTime = time.Now()
+	
+	threshold := int64(cb.config.CircuitBreaker.FailureThreshold)
+	if threshold == 0 {
+		threshold = 5
+	}
+	
+	if cb.failures >= threshold {
+		cb.state = "open"
+		fmt.Printf("\n🚨 CIRCUIT BREAKER OPENED - Too many failures (%d)\n", cb.failures)
+	}
+}
+
+func (cb *CircuitBreaker) recordSuccess() {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	
+	cb.successes++
+	
+	if cb.state == "half-open" {
+		successThreshold := int64(cb.config.CircuitBreaker.SuccessThreshold)
+		if successThreshold == 0 {
+			successThreshold = 2
+		}
+		
+		if cb.successes >= successThreshold {
+			cb.state = "closed"
+			cb.failures = 0
+			cb.successes = 0
+			fmt.Println("\n✅ CIRCUIT BREAKER CLOSED - Service recovered")
+		}
+	}
+}
+
+func (cb *CircuitBreaker) GetState() string {
+	cb.mu.RLock()
+	defer cb.mu.RUnlock()
+	return cb.state
+}
+
+// ============================================================================
+// RATE LIMITER
+// ============================================================================
+
+type RateLimiter struct {
+	limiter *rate.Limiter
+	enabled bool
+}
+
+func NewRateLimiter(config TestConfig) *RateLimiter {
+	if !config.RateLimit.Enabled {
+		return &RateLimiter{enabled: false}
+	}
+	
+	rps := config.RateLimit.RequestsPerSec
+	if rps <= 0 {
+		rps = 10
+	}
+	
+	burst := config.RateLimit.Burst
+	if burst <= 0 {
+		burst = int(rps)
+	}
+	
+	return &RateLimiter{
+		limiter: rate.NewLimiter(rate.Limit(rps), burst),
+		enabled: true,
+	}
+}
+
+func (rl *RateLimiter) Wait(ctx context.Context) error {
+	if !rl.enabled {
+		return nil
+	}
+	return rl.limiter.Wait(ctx)
+}
+
+// ============================================================================
+// SCHEMA INTROSPECTOR
+// ============================================================================
+
+type SchemaIntrospector struct {
+	config TestConfig
+	schema map[string]interface{}
+	mu     sync.RWMutex
+}
+
+func NewSchemaIntrospector(config TestConfig) *SchemaIntrospector {
+	return &SchemaIntrospector{
+		config: config,
+	}
+}
+
+func (si *SchemaIntrospector) FetchSchema() error {
+	if !si.config.GraphQL.ValidateSchema {
+		return nil
+	}
+	
+	introspectionQuery := `
+	query IntrospectionQuery {
+		__schema {
+			queryType { name }
+			mutationType { name }
+			types {
+				name
+				kind
+				description
+			}
+		}
+	}
+	`
+	
+	url := si.config.GraphQL.IntrospectionURL
+	if url == "" {
+		url = si.config.Target.URL
+	}
+	
+	requestBody := map[string]interface{}{"query": introspectionQuery}
+	jsonData, _ := json.Marshal(requestBody)
+	
+	req, err := http.NewRequest("POST", url, bytes.NewBuffer(jsonData))
+	if err != nil {
+		return err
+	}
+	
+	req.Header.Set("Content-Type", "application/json")
+	for key, value := range si.config.Target.Headers {
+		req.Header.Set(key, value)
+	}
+	
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	
+	body, _ := io.ReadAll(resp.Body)
+	
+	var result map[string]interface{}
+	if err := json.Unmarshal(body, &result); err != nil {
+		return err
+	}
+	
+	si.mu.Lock()
+	si.schema = result
+	si.mu.Unlock()
+	
+	return nil
+}
+
+func (si *SchemaIntrospector) AnalyzeComplexity(query string) int {
+	if !si.config.GraphQL.AnalyzeComplexity {
+		return 0
+	}
+	
+	complexity := 0
+	depth := 0
+	maxDepth := 0
+	
+	for _, char := range query {
+		switch char {
+		case '{':
+			depth++
+			if depth > maxDepth {
+				maxDepth = depth
+			}
+		case '}':
+			depth--
+		}
+	}
+	
+	fieldCount := strings.Count(query, "\n")
+	complexity = fieldCount + (maxDepth * 10)
+	
+	return complexity
+}
+
+// ============================================================================
+// HTTP CLIENT
+// ============================================================================
+
+type AdvancedHTTPClient struct {
+	client *http.Client
+	config TestConfig
+}
+
+func NewAdvancedHTTPClient(config TestConfig) *AdvancedHTTPClient {
+	maxIdle := config.Connection.MaxIdleConns
+	if maxIdle == 0 {
+		maxIdle = 100
+	}
+	
+	maxIdlePerHost := config.Connection.MaxIdleConnsPerHost
+	if maxIdlePerHost == 0 {
+		maxIdlePerHost = 10
+	}
+	
+	idleTimeout := config.Connection.IdleConnTimeout
+	if idleTimeout == 0 {
+		idleTimeout = 90
+	}
+	
+	requestTimeout := config.Connection.RequestTimeout
+	if requestTimeout == 0 {
+		requestTimeout = 30
+	}
+	
+	transport := &http.Transport{
+		MaxIdleConns:        maxIdle,
+		MaxIdleConnsPerHost: maxIdlePerHost,
+		IdleConnTimeout:     time.Duration(idleTimeout) * time.Second,
+		DisableKeepAlives:   false,
+		DisableCompression:  false,
+		ForceAttemptHTTP2:   config.Connection.HTTP2Enabled,
+	}
+	
+	return &AdvancedHTTPClient{
+		client: &http.Client{
+			Transport: transport,
+			Timeout:   time.Duration(requestTimeout) * time.Second,
+		},
+		config: config,
+	}
+}
+
+func (ahc *AdvancedHTTPClient) Do(req *http.Request) (*http.Response, error) {
+	return ahc.client.Do(req)
+}
+
+// ============================================================================
+// LIVE PROGRESS TRACKER
+// ============================================================================
+
 type LiveProgressTracker struct {
-	totalTests    int32
+	totalTests     int32
 	completedTests int32
-	passedTests   int32
-	failedTests   int32
-	startTime     time.Time
-	mu            sync.Mutex
+	passedTests    int32
+	failedTests    int32
+	startTime      time.Time
 }
 
 func NewLiveProgressTracker(total int) *LiveProgressTracker {
@@ -134,7 +458,6 @@ func (lpt *LiveProgressTracker) DisplayLive() {
 		eta = avgTimePerTest * time.Duration(remaining)
 	}
 	
-	// Progress bar
 	barWidth := 40
 	filledWidth := int(percentage * float64(barWidth) / 100)
 	bar := strings.Repeat("█", filledWidth) + strings.Repeat("░", barWidth-filledWidth)
@@ -143,7 +466,10 @@ func (lpt *LiveProgressTracker) DisplayLive() {
 		bar, percentage, passed, failed, elapsed.Round(time.Second), eta.Round(time.Second))
 }
 
-// Percentile Calculator
+// ============================================================================
+// PERCENTILE CALCULATOR
+// ============================================================================
+
 type PercentileCalculator struct{}
 
 func (pc *PercentileCalculator) Calculate(results []TestResult) map[string]time.Duration {
@@ -159,24 +485,22 @@ func (pc *PercentileCalculator) Calculate(results []TestResult) map[string]time.
 		return times[i] < times[j]
 	})
 	
-	percentiles := map[string]time.Duration{
-		"P50":  pc.percentile(times, 50),
-		"P75":  pc.percentile(times, 75),
-		"P90":  pc.percentile(times, 90),
-		"P95":  pc.percentile(times, 95),
-		"P99":  pc.percentile(times, 99),
-		"Min":  times[0],
-		"Max":  times[len(times)-1],
+	return map[string]time.Duration{
+		"P50": pc.percentile(times, 50),
+		"P75": pc.percentile(times, 75),
+		"P90": pc.percentile(times, 90),
+		"P95": pc.percentile(times, 95),
+		"P99": pc.percentile(times, 99),
+		"Min": times[0],
+		"Max": times[len(times)-1],
 	}
-	
-	return percentiles
 }
 
 func (pc *PercentileCalculator) percentile(sortedTimes []time.Duration, p float64) time.Duration {
 	if len(sortedTimes) == 0 {
 		return 0
 	}
-	index := int(math.Ceil(float64(len(sortedTimes)) * p / 100)) - 1
+	index := int(math.Ceil(float64(len(sortedTimes))*p/100)) - 1
 	if index < 0 {
 		index = 0
 	}
@@ -186,7 +510,10 @@ func (pc *PercentileCalculator) percentile(sortedTimes []time.Duration, p float6
 	return sortedTimes[index]
 }
 
-// HTML Report Generator
+// ============================================================================
+// HTML REPORT GENERATOR
+// ============================================================================
+
 type HTMLReportGenerator struct {
 	Config TestConfig
 }
@@ -229,15 +556,14 @@ func (hrg *HTMLReportGenerator) generateHTML(results []TestResult, duration time
 	html := fmt.Sprintf(`<!DOCTYPE html>
 <html>
 <head>
-    <title>GraphQL Performance Test Report - %s</title>
+    <title>GraphQL Performance Report - %s</title>
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
         body { 
-            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            font-family: 'Segoe UI', system-ui, sans-serif;
             background: linear-gradient(135deg, #667eea 0%%, #764ba2 100%%);
             padding: 20px;
-            color: #333;
         }
         .container {
             max-width: 1400px;
@@ -254,7 +580,6 @@ func (hrg *HTMLReportGenerator) generateHTML(results []TestResult, duration time
             text-align: center;
         }
         .header h1 { font-size: 2.5em; margin-bottom: 10px; }
-        .header p { font-size: 1.2em; opacity: 0.9; }
         .stats-grid {
             display: grid;
             grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
@@ -280,11 +605,8 @@ func (hrg *HTMLReportGenerator) generateHTML(results []TestResult, duration time
             font-size: 0.9em;
             color: #666;
             text-transform: uppercase;
-            letter-spacing: 1px;
         }
-        .charts-section {
-            padding: 40px;
-        }
+        .charts-section { padding: 40px; }
         .chart-container {
             margin-bottom: 40px;
             background: white;
@@ -314,24 +636,14 @@ func (hrg *HTMLReportGenerator) generateHTML(results []TestResult, duration time
             color: white;
             font-weight: 600;
         }
-        .percentiles-table tr:hover {
-            background: #f8f9fa;
-        }
         .success { color: #28a745; }
         .failure { color: #dc3545; }
-        .footer {
-            text-align: center;
-            padding: 20px;
-            background: #f8f9fa;
-            color: #666;
-            font-size: 0.9em;
-        }
     </style>
 </head>
 <body>
     <div class="container">
         <div class="header">
-            <h1>🚀 GraphQL Performance Test Report</h1>
+            <h1>🚀 Production GraphQL Performance Report</h1>
             <p>%s</p>
             <p style="font-size: 0.9em; margin-top: 10px;">Generated: %s</p>
         </div>
@@ -346,20 +658,12 @@ func (hrg *HTMLReportGenerator) generateHTML(results []TestResult, duration time
                 <div class="stat-value" style="color: %s">%.1f%%%%</div>
             </div>
             <div class="stat-card">
-                <div class="stat-label">Avg Response Time</div>
+                <div class="stat-label">Avg Response</div>
                 <div class="stat-value">%v</div>
             </div>
             <div class="stat-card">
-                <div class="stat-label">Total Duration</div>
+                <div class="stat-label">Duration</div>
                 <div class="stat-value">%v</div>
-            </div>
-            <div class="stat-card">
-                <div class="stat-label">Passed Tests</div>
-                <div class="stat-value success">%d</div>
-            </div>
-            <div class="stat-card">
-                <div class="stat-label">Failed Tests</div>
-                <div class="stat-value failure">%d</div>
             </div>
         </div>
         
@@ -370,19 +674,14 @@ func (hrg *HTMLReportGenerator) generateHTML(results []TestResult, duration time
             </div>
             
             <div class="chart-container">
-                <div class="chart-title">⏱️ Response Time Over Tests</div>
+                <div class="chart-title">⏱️ Response Time Trend</div>
                 <canvas id="responseTimeChart" height="100"></canvas>
             </div>
             
             <div class="chart-container">
                 <div class="chart-title">📈 Percentile Analysis</div>
                 <table class="percentiles-table">
-                    <thead>
-                        <tr>
-                            <th>Percentile</th>
-                            <th>Response Time</th>
-                        </tr>
-                    </thead>
+                    <thead><tr><th>Percentile</th><th>Response Time</th></tr></thead>
                     <tbody>
                         <tr><td>Minimum</td><td>%v</td></tr>
                         <tr><td>P50 (Median)</td><td>%v</td></tr>
@@ -394,10 +693,6 @@ func (hrg *HTMLReportGenerator) generateHTML(results []TestResult, duration time
                     </tbody>
                 </table>
             </div>
-        </div>
-        
-        <div class="footer">
-            Generated by Ultimate GraphQL Performance Tester | %s
         </div>
     </div>
     
@@ -411,12 +706,7 @@ func (hrg *HTMLReportGenerator) generateHTML(results []TestResult, duration time
                     backgroundColor: ['#28a745', '#dc3545']
                 }]
             },
-            options: {
-                responsive: true,
-                plugins: {
-                    legend: { position: 'bottom' }
-                }
-            }
+            options: { responsive: true, plugins: { legend: { position: 'bottom' }}}
         });
         
         new Chart(document.getElementById('responseTimeChart'), {
@@ -434,17 +724,10 @@ func (hrg *HTMLReportGenerator) generateHTML(results []TestResult, duration time
             },
             options: {
                 responsive: true,
-                plugins: {
-                    legend: { display: false }
-                },
+                plugins: { legend: { display: false }},
                 scales: {
-                    y: {
-                        beginAtZero: true,
-                        title: { display: true, text: 'Milliseconds' }
-                    },
-                    x: {
-                        title: { display: true, text: 'Test Number' }
-                    }
+                    y: { beginAtZero: true, title: { display: true, text: 'Milliseconds' }},
+                    x: { title: { display: true, text: 'Test Number' }}
                 }
             }
         });
@@ -459,8 +742,6 @@ func (hrg *HTMLReportGenerator) generateHTML(results []TestResult, duration time
 		passRate,
 		avgResponseTime,
 		duration.Round(time.Second),
-		passed,
-		failed,
 		percentiles["Min"],
 		percentiles["P50"],
 		percentiles["P75"],
@@ -468,7 +749,6 @@ func (hrg *HTMLReportGenerator) generateHTML(results []TestResult, duration time
 		percentiles["P95"],
 		percentiles["P99"],
 		percentiles["Max"],
-		time.Now().Format("2006-01-02 15:04:05"),
 		passed,
 		failed,
 		totalTests,
@@ -478,7 +758,10 @@ func (hrg *HTMLReportGenerator) generateHTML(results []TestResult, duration time
 	return html
 }
 
-// Retry Handler
+// ============================================================================
+// RETRY HANDLER
+// ============================================================================
+
 type RetryHandler struct {
 	config TestConfig
 }
@@ -537,7 +820,10 @@ func (rh *RetryHandler) ExecuteWithRetry(fn func() (TestResult, error)) TestResu
 	return result
 }
 
-// Query Validator
+// ============================================================================
+// VALIDATORS
+// ============================================================================
+
 type QueryValidator struct{}
 
 func NewQueryValidator() *QueryValidator {
@@ -552,8 +838,8 @@ func (qv *QueryValidator) ValidateQuery(query string) (bool, []string) {
 		errors = append(errors, "Query is empty")
 	}
 	
-	if !strings.HasPrefix(cleanQuery, "query") && !strings.HasPrefix(cleanQuery, "mutation") {
-		errors = append(errors, "Query must start with 'query' or 'mutation'")
+	if !strings.HasPrefix(cleanQuery, "query") && !strings.HasPrefix(cleanQuery, "mutation") && !strings.HasPrefix(cleanQuery, "subscription") {
+		errors = append(errors, "Query must start with 'query', 'mutation', or 'subscription'")
 	}
 	
 	openBraces := strings.Count(cleanQuery, "{")
@@ -568,7 +854,6 @@ func (qv *QueryValidator) ValidateQuery(query string) (bool, []string) {
 	return len(errors) == 0, errors
 }
 
-// Variable Substitutor
 type VariableSubstitutor struct {
 	variables map[string][]interface{}
 	index     int
@@ -599,7 +884,6 @@ func (vs *VariableSubstitutor) SubstituteVariables(query string) string {
 	return result
 }
 
-// Threshold Checker
 type ThresholdChecker struct {
 	maxResponseTime time.Duration
 	minSuccessRate  float64
@@ -636,7 +920,6 @@ func (tc *ThresholdChecker) CheckResult(result *TestResult) {
 	result.Passed = true
 }
 
-// Assertion Validator
 type AssertionValidator struct {
 	assertions []Assertion
 }
@@ -685,153 +968,95 @@ func (av *AssertionValidator) getValueByPath(data map[string]interface{}, path s
 	return nil
 }
 
-// Pretty Dashboard
-type PrettyDashboard struct {
+// ============================================================================
+// DASHBOARD
+// ============================================================================
+
+type Dashboard struct {
 	ChartWidth int
-	Colors     map[string]string
 }
 
-func NewPrettyDashboard(width int) *PrettyDashboard {
+func NewDashboard(width int) *Dashboard {
 	if width == 0 {
 		width = 50
 	}
-	return &PrettyDashboard{
-		ChartWidth: width,
-		Colors: map[string]string{
-			"bar":     "█",
-			"partial": "▓",
-			"light":   "░",
-		},
-	}
+	return &Dashboard{ChartWidth: width}
 }
 
-func (pd *PrettyDashboard) GenerateTerminalDashboard(results []TestResult, testDuration time.Duration, percentiles map[string]time.Duration) {
-	fmt.Println("\n\n" + strings.Repeat("=", 60))
-	fmt.Println("📊 PERFORMANCE DASHBOARD")
-	fmt.Println(strings.Repeat("=", 60))
+func (d *Dashboard) GenerateReport(results []TestResult, duration time.Duration, percentiles map[string]time.Duration, circuitBreakerState string) {
+	fmt.Println("\n\n" + strings.Repeat("=", 70))
+	fmt.Println("📊 PRODUCTION GRAPHQL PERFORMANCE REPORT")
+	fmt.Println(strings.Repeat("=", 70))
 	
-	pd.showOverview(results, testDuration)
-	pd.showPerformanceCharts(results)
-	pd.showPercentiles(percentiles)
-	pd.showResponseTimeDistribution(results)
-	pd.showTimelineAnalysis(results, testDuration)
-	pd.showRobotPerformance(results)
-	pd.showRetryAnalysis(results)
-	pd.showRecommendations(results)
+	d.showOverview(results, duration, circuitBreakerState)
+	d.showPercentiles(percentiles)
+	d.showDistribution(results)
+	d.showRecommendations(results, percentiles)
 	
-	fmt.Println(strings.Repeat("=", 60))
+	fmt.Println(strings.Repeat("=", 70))
 }
 
-func (pd *PrettyDashboard) showOverview(results []TestResult, testDuration time.Duration) {
-	fmt.Println("\n📋 TEST OVERVIEW")
-	fmt.Println(strings.Repeat("-", 30))
+func (d *Dashboard) showOverview(results []TestResult, duration time.Duration, cbState string) {
+	fmt.Println("\n📋 TEST SUMMARY")
+	fmt.Println(strings.Repeat("-", 40))
 	
-	totalTests := len(results)
-	successful := 0
+	total := len(results)
 	passed := 0
+	failed := 0
 	totalResponseTime := time.Duration(0)
-	totalDataTransfer := 0
+	totalBytes := int64(0)
+	retried := 0
 	
-	for _, result := range results {
-		if result.Success {
-			successful++
-		}
-		if result.Passed {
+	for _, r := range results {
+		if r.Passed {
 			passed++
+		} else {
+			failed++
 		}
-		totalResponseTime += result.ResponseTime
-		totalDataTransfer += result.ResponseSize
-	}
-	
-	successRate := float64(successful) / float64(totalTests) * 100
-	passRate := float64(passed) / float64(totalTests) * 100
-	avgResponseTime := totalResponseTime / time.Duration(totalTests)
-	throughput := float64(totalTests) / testDuration.Seconds()
-	
-	fmt.Printf("🎯 Total Tests:      %d\n", totalTests)
-	fmt.Printf("✅ Success Rate:     %.1f%% (%d/%d)\n", successRate, successful, totalTests)
-	fmt.Printf("🏆 Pass Rate:        %.1f%% (%d/%d)\n", passRate, passed, totalTests)
-	fmt.Printf("⏱️  Avg Response:     %v\n", avgResponseTime)
-	fmt.Printf("🚀 Throughput:       %.2f tests/sec\n", throughput)
-	fmt.Printf("📦 Data Transfer:    %d bytes\n", totalDataTransfer)
-	fmt.Printf("⏲️  Total Duration:   %v\n", testDuration)
-}
-
-func (pd *PrettyDashboard) showPerformanceCharts(results []TestResult) {
-	fmt.Println("\n📊 PERFORMANCE CHARTS")
-	fmt.Println(strings.Repeat("-", 30))
-	
-	successful := 0
-	passed := 0
-	for _, result := range results {
-		if result.Success {
-			successful++
-		}
-		if result.Passed {
-			passed++
+		totalResponseTime += r.ResponseTime
+		totalBytes += int64(r.ResponseSize)
+		if r.Attempts > 1 {
+			retried++
 		}
 	}
 	
-	successRate := float64(successful) / float64(len(results)) * 100
-	passRate := float64(passed) / float64(len(results)) * 100
+	passRate := float64(passed) / float64(total) * 100
+	avgResponse := totalResponseTime / time.Duration(total)
+	throughput := float64(total) / duration.Seconds()
 	
-	fmt.Printf("\n🎯 Success Rate: %.1f%%\n", successRate)
-	pd.drawProgressBar("Success", successRate, 100)
+	fmt.Printf("🎯 Total Tests:        %d\n", total)
+	fmt.Printf("✅ Passed:             %d (%.1f%%)\n", passed, passRate)
+	fmt.Printf("❌ Failed:             %d\n", failed)
+	fmt.Printf("⏱️  Avg Response:       %v\n", avgResponse)
+	fmt.Printf("🚀 Throughput:         %.2f req/sec\n", throughput)
+	fmt.Printf("📦 Data Transferred:   %.2f MB\n", float64(totalBytes)/(1024*1024))
+	fmt.Printf("⏲️  Total Duration:     %v\n", duration.Round(time.Second))
 	
-	fmt.Printf("\n🏆 Pass Rate: %.1f%%\n", passRate)
-	pd.drawProgressBar("Pass", passRate, 100)
-	
-	overallScore := (successRate + passRate) / 2
-	fmt.Printf("\n🌟 Overall Score: %.1f/100\n", overallScore)
-	
-	rating := ""
-	emoji := ""
-	switch {
-	case overallScore >= 90:
-		rating = "EXCELLENT"
-		emoji = "🏆"
-	case overallScore >= 80:
-		rating = "GOOD"
-		emoji = "👍"
-	case overallScore >= 70:
-		rating = "FAIR"
-		emoji = "👌"
-	default:
-		rating = "NEEDS IMPROVEMENT"
-		emoji = "⚠️"
+	if retried > 0 {
+		fmt.Printf("🔄 Retried Tests:      %d\n", retried)
 	}
-	fmt.Printf("Rating: %s %s\n", emoji, rating)
+	
+	if cbState != "" && cbState != "closed" {
+		fmt.Printf("🔌 Circuit Breaker:    %s\n", strings.ToUpper(cbState))
+	}
 }
 
-func (pd *PrettyDashboard) drawProgressBar(label string, value, maxValue float64) {
-	percentage := (value / maxValue) * 100
-	filledWidth := int(percentage * float64(pd.ChartWidth) / 100)
+func (d *Dashboard) showPercentiles(percentiles map[string]time.Duration) {
+	fmt.Println("\n📈 RESPONSE TIME PERCENTILES")
+	fmt.Println(strings.Repeat("-", 40))
 	
-	fmt.Printf("%s: [", label)
-	for i := 0; i < filledWidth; i++ {
-		fmt.Print(pd.Colors["bar"])
-	}
-	for i := filledWidth; i < pd.ChartWidth; i++ {
-		fmt.Print(pd.Colors["light"])
-	}
-	fmt.Printf("] %.1f%%\n", percentage)
+	fmt.Printf("Min:  %8v\n", percentiles["Min"])
+	fmt.Printf("P50:  %8v  (Median)\n", percentiles["P50"])
+	fmt.Printf("P75:  %8v\n", percentiles["P75"])
+	fmt.Printf("P90:  %8v\n", percentiles["P90"])
+	fmt.Printf("P95:  %8v\n", percentiles["P95"])
+	fmt.Printf("P99:  %8v\n", percentiles["P99"])
+	fmt.Printf("Max:  %8v\n", percentiles["Max"])
 }
 
-func (pd *PrettyDashboard) showPercentiles(percentiles map[string]time.Duration) {
-	fmt.Println("\n📈 PERCENTILE ANALYSIS")
-	fmt.Println(strings.Repeat("-", 30))
-	
-	fmt.Printf("Min:  %v\n", percentiles["Min"])
-	fmt.Printf("P50:  %v (Median)\n", percentiles["P50"])
-	fmt.Printf("P75:  %v\n", percentiles["P75"])
-	fmt.Printf("P90:  %v\n", percentiles["P90"])
-	fmt.Printf("P95:  %v\n", percentiles["P95"])
-	fmt.Printf("P99:  %v\n", percentiles["P99"])
-	fmt.Printf("Max:  %v\n", percentiles["Max"])
-}
-
-func (pd *PrettyDashboard) showResponseTimeDistribution(results []TestResult) {
-	fmt.Println("\n⏱️  Response Time Distribution:")
+func (d *Dashboard) showDistribution(results []TestResult) {
+	fmt.Println("\n⏱️  RESPONSE TIME DISTRIBUTION")
+	fmt.Println(strings.Repeat("-", 40))
 	
 	buckets := map[string]int{
 		"0-100ms":   0,
@@ -841,8 +1066,8 @@ func (pd *PrettyDashboard) showResponseTimeDistribution(results []TestResult) {
 		"2s+":       0,
 	}
 	
-	for _, result := range results {
-		ms := result.ResponseTime.Milliseconds()
+	for _, r := range results {
+		ms := r.ResponseTime.Milliseconds()
 		switch {
 		case ms <= 100:
 			buckets["0-100ms"]++
@@ -864,211 +1089,91 @@ func (pd *PrettyDashboard) showResponseTimeDistribution(results []TestResult) {
 		}
 	}
 	
-	bucketOrder := []string{"0-100ms", "100-500ms", "500ms-1s", "1s-2s", "2s+"}
-	for _, bucket := range bucketOrder {
+	order := []string{"0-100ms", "100-500ms", "500ms-1s", "1s-2s", "2s+"}
+	for _, bucket := range order {
 		count := buckets[bucket]
+		barWidth := 0
 		if maxCount > 0 {
-			percentage := float64(count) / float64(maxCount) * 100
-			barWidth := int(percentage * 20 / 100)
-			
-			fmt.Printf("  %-10s ", bucket)
-			for i := 0; i < barWidth; i++ {
-				fmt.Print("▓")
-			}
-			for i := barWidth; i < 20; i++ {
-				fmt.Print("░")
-			}
-			fmt.Printf(" %d tests\n", count)
+			barWidth = int(float64(count) / float64(maxCount) * 30)
 		}
+		
+		bar := strings.Repeat("█", barWidth) + strings.Repeat("░", 30-barWidth)
+		fmt.Printf("%-10s [%s] %4d\n", bucket, bar, count)
 	}
 }
 
-func (pd *PrettyDashboard) showTimelineAnalysis(results []TestResult, testDuration time.Duration) {
-	fmt.Println("\n📈 PERFORMANCE TIMELINE")
-	fmt.Println(strings.Repeat("-", 30))
-	
-	if len(results) == 0 {
-		return
-	}
-	
-	bucketCount := 5
-	bucketDuration := testDuration / time.Duration(bucketCount)
-	buckets := make([][]TestResult, bucketCount)
-	
-	startTime := results[0].Timestamp
-	for _, result := range results {
-		timeSinceStart := result.Timestamp.Sub(startTime)
-		bucketIndex := int(timeSinceStart / bucketDuration)
-		if bucketIndex >= bucketCount {
-			bucketIndex = bucketCount - 1
-		}
-		buckets[bucketIndex] = append(buckets[bucketIndex], result)
-	}
-	
-	fmt.Println("Time Period  | Avg Response | Pass Rate | Tests")
-	fmt.Println(strings.Repeat("-", 50))
-	
-	for i, bucket := range buckets {
-		if len(bucket) == 0 {
-			continue
-		}
-		
-		passed := 0
-		totalResponseTime := time.Duration(0)
-		for _, result := range bucket {
-			if result.Passed {
-				passed++
-			}
-			totalResponseTime += result.ResponseTime
-		}
-		
-		avgResponseTime := totalResponseTime / time.Duration(len(bucket))
-		passRate := float64(passed) / float64(len(bucket)) * 100
-		
-		startSeconds := i * int(bucketDuration.Seconds())
-		endSeconds := (i + 1) * int(bucketDuration.Seconds())
-		
-		fmt.Printf("%2ds-%2ds     | %9v | %6.1f%% | %5d\n",
-			startSeconds, endSeconds, avgResponseTime, passRate, len(bucket))
-	}
-}
-
-func (pd *PrettyDashboard) showRobotPerformance(results []TestResult) {
-	fmt.Println("\n🤖 ROBOT PERFORMANCE")
-	fmt.Println(strings.Repeat("-", 30))
-	
-	robotStats := make(map[int]struct {
-		passed            int
-		total             int
-		totalResponseTime time.Duration
-	})
-	
-	for _, result := range results {
-		stats := robotStats[result.RobotID]
-		stats.total++
-		stats.totalResponseTime += result.ResponseTime
-		if result.Passed {
-			stats.passed++
-		}
-		robotStats[result.RobotID] = stats
-	}
-	
-	fmt.Println("Robot | Pass Rate | Avg Response | Tests")
+func (d *Dashboard) showRecommendations(results []TestResult, percentiles map[string]time.Duration) {
+	fmt.Println("\n💡 RECOMMENDATIONS")
 	fmt.Println(strings.Repeat("-", 40))
 	
-	for robotID, stats := range robotStats {
-		passRate := float64(stats.passed) / float64(stats.total) * 100
-		avgResponseTime := stats.totalResponseTime / time.Duration(stats.total)
-		fmt.Printf("  #%d  |  %5.1f%%  | %9v | %5d\n",
-			robotID, passRate, avgResponseTime, stats.total)
-	}
-}
-
-func (pd *PrettyDashboard) showRetryAnalysis(results []TestResult) {
-	fmt.Println("\n🔄 RETRY ANALYSIS")
-	fmt.Println(strings.Repeat("-", 30))
-	
-	retriedTests := 0
-	totalAttempts := 0
-	maxAttempts := 0
-	
-	for _, result := range results {
-		totalAttempts += result.Attempts
-		if result.Attempts > 1 {
-			retriedTests++
-		}
-		if result.Attempts > maxAttempts {
-			maxAttempts = result.Attempts
-		}
-	}
-	
-	if retriedTests > 0 {
-		retryRate := float64(retriedTests) / float64(len(results)) * 100
-		avgAttempts := float64(totalAttempts) / float64(len(results))
-		
-		fmt.Printf("Tests with Retries:  %d (%.1f%%)\n", retriedTests, retryRate)
-		fmt.Printf("Avg Attempts:        %.2f\n", avgAttempts)
-		fmt.Printf("Max Attempts:        %d\n", maxAttempts)
-	} else {
-		fmt.Println("No retries were needed - excellent!")
-	}
-}
-
-func (pd *PrettyDashboard) showRecommendations(results []TestResult) {
-	fmt.Println("\n💡 RECOMMENDATIONS")
-	fmt.Println(strings.Repeat("-", 30))
-	
 	passed := 0
-	totalResponseTime := time.Duration(0)
-	slowCount := 0
-	retriedTests := 0
-	
-	for _, result := range results {
-		if result.Passed {
+	for _, r := range results {
+		if r.Passed {
 			passed++
-		}
-		totalResponseTime += result.ResponseTime
-		if result.ResponseTime > 1*time.Second {
-			slowCount++
-		}
-		if result.Attempts > 1 {
-			retriedTests++
 		}
 	}
 	
 	passRate := float64(passed) / float64(len(results)) * 100
-	avgResponseTime := totalResponseTime / time.Duration(len(results))
+	p95 := percentiles["P95"]
 	
 	if passRate < 95 {
-		fmt.Println("⚠️  Pass rate below 95% - Review failed test reasons")
+		fmt.Println("⚠️  Pass rate below 95% - Investigate failures")
 	}
-	if avgResponseTime > 500*time.Millisecond {
-		fmt.Println("🐌 Average response time high - Consider optimization")
+	if p95 > 1*time.Second {
+		fmt.Println("🐌 P95 latency high - Optimize queries")
 	}
-	if slowCount > len(results)/10 {
-		fmt.Println("⏰ Many slow responses - Check server capacity")
+	if passRate >= 99 && p95 < 500*time.Millisecond {
+		fmt.Println("🎉 Excellent! Ready for production")
 	}
-	if retriedTests > len(results)/20 {
-		fmt.Println("🔄 High retry rate - Check network stability")
-	}
-	if passRate >= 95 && avgResponseTime < 500*time.Millisecond {
-		fmt.Println("🎉 Excellent performance! Consider stress testing")
+	if passRate >= 95 && passRate < 99 {
+		fmt.Println("👍 Good performance - Monitor edge cases")
 	}
 }
 
-// Main Sampler
-type UltimateGraphQLSampler struct {
+// ============================================================================
+// MAIN SAMPLER
+// ============================================================================
+
+type ProductionGraphQLSampler struct {
 	Config              TestConfig
 	Validator           *QueryValidator
 	VariableSubstitutor *VariableSubstitutor
 	ThresholdChecker    *ThresholdChecker
 	AssertionValidator  *AssertionValidator
 	RetryHandler        *RetryHandler
+	HTTPClient          *AdvancedHTTPClient
+	CircuitBreaker      *CircuitBreaker
+	RateLimiter         *RateLimiter
+	SchemaIntrospector  *SchemaIntrospector
 }
 
-func NewUltimateGraphQLSampler(config TestConfig) (*UltimateGraphQLSampler, error) {
+func NewProductionGraphQLSampler(config TestConfig) (*ProductionGraphQLSampler, error) {
 	thresholdChecker, _ := NewThresholdChecker(
 		config.Thresholds.MaxResponseTime,
 		config.Thresholds.MinSuccessRate,
 	)
 	
-	return &UltimateGraphQLSampler{
+	return &ProductionGraphQLSampler{
 		Config:              config,
 		Validator:           NewQueryValidator(),
 		VariableSubstitutor: NewVariableSubstitutor(config.Variables),
 		ThresholdChecker:    thresholdChecker,
 		AssertionValidator:  NewAssertionValidator(config),
 		RetryHandler:        NewRetryHandler(config),
+		HTTPClient:          NewAdvancedHTTPClient(config),
+		CircuitBreaker:      NewCircuitBreaker(config),
+		RateLimiter:         NewRateLimiter(config),
+		SchemaIntrospector:  NewSchemaIntrospector(config),
 	}, nil
 }
 
-func (s *UltimateGraphQLSampler) DoTest(robotID int) TestResult {
+func (s *ProductionGraphQLSampler) DoTest(robotID int) TestResult {
 	return s.RetryHandler.ExecuteWithRetry(func() (TestResult, error) {
 		return s.executeTest(robotID)
 	})
 }
 
-func (s *UltimateGraphQLSampler) executeTest(robotID int) (TestResult, error) {
+func (s *ProductionGraphQLSampler) executeTest(robotID int) (TestResult, error) {
 	startTime := time.Now()
 	result := TestResult{
 		TestName:  s.Config.TestName,
@@ -1076,95 +1181,146 @@ func (s *UltimateGraphQLSampler) executeTest(robotID int) (TestResult, error) {
 		Timestamp: startTime,
 	}
 	
-	valid, errors := s.Validator.ValidateQuery(s.Config.Target.Query)
-	if !valid {
+	ctx := context.Background()
+	if err := s.RateLimiter.Wait(ctx); err != nil {
 		result.Success = false
-		result.ErrorMessage = "Validation failed: " + strings.Join(errors, "; ")
-		result.ResponseTime = time.Since(startTime)
-		s.ThresholdChecker.CheckResult(&result)
-		return result, fmt.Errorf("validation failed")
-	}
-	
-	finalQuery := s.VariableSubstitutor.SubstituteVariables(s.Config.Target.Query)
-	
-	requestBody := map[string]interface{}{"query": finalQuery}
-	jsonData, _ := json.Marshal(requestBody)
-	
-	request, err := http.NewRequest("POST", s.Config.Target.URL, bytes.NewBuffer(jsonData))
-	if err != nil {
-		result.Success = false
-		result.ErrorMessage = err.Error()
-		result.ResponseTime = time.Since(startTime)
-		s.ThresholdChecker.CheckResult(&result)
+		result.ErrorMessage = "Rate limit error: " + err.Error()
 		return result, err
 	}
 	
-	request.Header.Set("Content-Type", "application/json")
-	for key, value := range s.Config.Target.Headers {
-		request.Header.Set(key, value)
-	}
-	
-	client := &http.Client{Timeout: 30 * time.Second}
-	response, err := client.Do(request)
-	if err != nil {
-		result.Success = false
-		result.ErrorMessage = err.Error()
+	err := s.CircuitBreaker.Call(func() error {
+		valid, errors := s.Validator.ValidateQuery(s.Config.Target.Query)
+		if !valid {
+			result.Success = false
+			result.ErrorMessage = "Validation failed: " + strings.Join(errors, "; ")
+			return fmt.Errorf("validation failed")
+		}
+		
+		if s.Config.GraphQL.AnalyzeComplexity {
+			complexity := s.SchemaIntrospector.AnalyzeComplexity(s.Config.Target.Query)
+			result.QueryComplexity = complexity
+			
+			if s.Config.GraphQL.MaxComplexity > 0 && complexity > s.Config.GraphQL.MaxComplexity {
+				result.Success = false
+				result.ErrorMessage = fmt.Sprintf("Query complexity %d exceeds max %d", complexity, s.Config.GraphQL.MaxComplexity)
+				return fmt.Errorf("complexity exceeded")
+			}
+		}
+		
+		finalQuery := s.VariableSubstitutor.SubstituteVariables(s.Config.Target.Query)
+		
+		requestBody := map[string]interface{}{"query": finalQuery}
+		jsonData, _ := json.Marshal(requestBody)
+		
+		request, err := http.NewRequest("POST", s.Config.Target.URL, bytes.NewBuffer(jsonData))
+		if err != nil {
+			result.Success = false
+			result.ErrorMessage = err.Error()
+			return err
+		}
+		
+		request.Header.Set("Content-Type", "application/json")
+		for key, value := range s.Config.Target.Headers {
+			request.Header.Set(key, value)
+		}
+		
+		response, err := s.HTTPClient.Do(request)
+		if err != nil {
+			result.Success = false
+			result.ErrorMessage = err.Error()
+			return err
+		}
+		defer response.Body.Close()
+		
+		responseBody, _ := io.ReadAll(response.Body)
 		result.ResponseTime = time.Since(startTime)
+		result.ResponseSize = len(responseBody)
+		
+		var graphqlResponse struct {
+			Data   map[string]interface{} `json:"data"`
+			Errors []struct {
+				Message string `json:"message"`
+			} `json:"errors"`
+		}
+		
+		json.Unmarshal(responseBody, &graphqlResponse)
+		
+		if len(graphqlResponse.Errors) > 0 {
+			result.Success = false
+			result.ErrorMessage = graphqlResponse.Errors[0].Message
+			return fmt.Errorf("graphql error: %s", result.ErrorMessage)
+		} else {
+			result.Success = true
+			result.ResponseData = graphqlResponse.Data
+		}
+		
+		if len(s.Config.Assertions) > 0 {
+			assertionsPassed, assertionErrors := s.AssertionValidator.ValidateResponse(graphqlResponse.Data)
+			result.AssertionsPassed = assertionsPassed
+			result.AssertionErrors = assertionErrors
+		} else {
+			result.AssertionsPassed = true
+		}
+		
 		s.ThresholdChecker.CheckResult(&result)
-		return result, err
-	}
-	defer response.Body.Close()
+		
+		return nil
+	})
 	
-	responseBody, _ := io.ReadAll(response.Body)
+	if err != nil && result.ErrorMessage == "" {
+		result.ErrorMessage = err.Error()
+		result.Success = false
+	}
+	
 	result.ResponseTime = time.Since(startTime)
-	result.ResponseSize = len(responseBody)
-	
-	var graphqlResponse struct {
-		Data   map[string]interface{} `json:"data"`
-		Errors []struct {
-			Message string `json:"message"`
-		} `json:"errors"`
-	}
-	
-	json.Unmarshal(responseBody, &graphqlResponse)
-	
-	if len(graphqlResponse.Errors) > 0 {
-		result.Success = false
-		result.ErrorMessage = graphqlResponse.Errors[0].Message
-	} else {
-		result.Success = true
-		result.ResponseData = graphqlResponse.Data
-	}
-	
-	if len(s.Config.Assertions) > 0 {
-		assertionsPassed, assertionErrors := s.AssertionValidator.ValidateResponse(graphqlResponse.Data)
-		result.AssertionsPassed = assertionsPassed
-		result.AssertionErrors = assertionErrors
-	} else {
-		result.AssertionsPassed = true
-	}
-	
 	s.ThresholdChecker.CheckResult(&result)
 	
-	return result, nil
+	return result, err
 }
 
+// ============================================================================
+// MAIN
+// ============================================================================
+
 func main() {
-	fmt.Println("🚀 ULTIMATE GraphQL Performance Tester - ENHANCED EDITION")
-	fmt.Println("   HTML Reports + Percentiles + Retry Logic + Live Dashboard!")
+	fmt.Println("🚀 PRODUCTION-GRADE GRAPHQL SAMPLER")
+	fmt.Println("   Built with Go • Faster than JMeter • Cloud-Native")
+	fmt.Println()
 	
 	if len(os.Args) < 2 {
 		fmt.Println("❌ Usage: go run main.go <config.yaml>")
+		fmt.Println("\nExample: go run main.go production-config.yaml")
 		return
 	}
 	
-	data, _ := os.ReadFile(os.Args[1])
+	data, err := os.ReadFile(os.Args[1])
+	if err != nil {
+		fmt.Printf("❌ Error reading config: %v\n", err)
+		return
+	}
+	
 	var config TestConfig
-	yaml.Unmarshal(data, &config)
+	if err := yaml.Unmarshal(data, &config); err != nil {
+		fmt.Printf("❌ Error parsing config: %v\n", err)
+		return
+	}
 	
-	sampler, _ := NewUltimateGraphQLSampler(config)
+	sampler, err := NewProductionGraphQLSampler(config)
+	if err != nil {
+		fmt.Printf("❌ Error creating sampler: %v\n", err)
+		return
+	}
 	
-	fmt.Println("\n🔍 Validating query...")
+	if config.GraphQL.ValidateSchema {
+		fmt.Println("🔍 Fetching GraphQL schema...")
+		if err := sampler.SchemaIntrospector.FetchSchema(); err != nil {
+			fmt.Printf("⚠️  Warning: Could not fetch schema: %v\n", err)
+		} else {
+			fmt.Println("✅ Schema fetched successfully")
+		}
+	}
+	
+	fmt.Println("🔍 Validating query...")
 	valid, errors := sampler.Validator.ValidateQuery(config.Target.Query)
 	if !valid {
 		fmt.Println("❌ Validation failed:")
@@ -1173,20 +1329,33 @@ func main() {
 		}
 		return
 	}
-	fmt.Println("✅ Query validated!")
+	fmt.Println("✅ Query validated")
 	
+	fmt.Printf("\n📋 Configuration:\n")
+	fmt.Printf("   Robots: %d\n", config.Load.Robots)
+	fmt.Printf("   Tests per robot: %d\n", config.Load.TestsPerRobot)
+	fmt.Printf("   Total tests: %d\n", config.Load.Robots*config.Load.TestsPerRobot)
+	
+	if config.Connection.HTTP2Enabled {
+		fmt.Println("   ✅ HTTP/2 enabled")
+	}
+	if config.RateLimit.Enabled {
+		fmt.Printf("   ⏱️  Rate limit: %.0f req/sec\n", config.RateLimit.RequestsPerSec)
+	}
+	if config.CircuitBreaker.Enabled {
+		fmt.Printf("   🔌 Circuit breaker: enabled (threshold: %d)\n", config.CircuitBreaker.FailureThreshold)
+	}
 	if config.Retry.Enabled {
-		fmt.Printf("🔄 Retry enabled: Max %d attempts with exponential backoff\n", config.Retry.MaxAttempts)
+		fmt.Printf("   🔄 Retry: enabled (max %d attempts)\n", config.Retry.MaxAttempts)
 	}
 	
-	fmt.Printf("\n🚀 Starting with %d robots...\n", config.Load.Robots)
+	fmt.Printf("\n🚀 Starting load test...\n\n")
 	
 	totalTests := config.Load.Robots * config.Load.TestsPerRobot
 	
 	var progressTracker *LiveProgressTracker
 	if config.Reporting.LiveDashboard {
 		progressTracker = NewLiveProgressTracker(totalTests)
-		fmt.Println()
 	}
 	
 	startTime := time.Now()
@@ -1197,6 +1366,12 @@ func main() {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
+			
+			if config.Load.RampUpTime > 0 {
+				delay := time.Duration(config.Load.RampUpTime) * time.Millisecond / time.Duration(config.Load.Robots)
+				time.Sleep(delay * time.Duration(id-1))
+			}
+			
 			for i := 0; i < config.Load.TestsPerRobot; i++ {
 				result := sampler.DoTest(id)
 				results <- result
@@ -1205,22 +1380,16 @@ func main() {
 					progressTracker.UpdateProgress(result.Passed)
 					progressTracker.DisplayLive()
 				} else if config.Reporting.ShowProgress {
-					if result.Passed {
-						fmt.Printf("✅ Robot #%d: PASSED in %v", id, result.ResponseTime)
-						if result.Attempts > 1 {
-							fmt.Printf(" (attempt %d)", result.Attempts)
-						}
-						fmt.Println()
-					} else {
-						fmt.Printf("❌ Robot #%d: FAILED - %s", id, result.FailureReason)
-						if result.Attempts > 1 {
-							fmt.Printf(" (after %d attempts)", result.Attempts)
-						}
-						fmt.Println()
+					status := "✅"
+					if !result.Passed {
+						status = "❌"
 					}
+					fmt.Printf("%s Robot #%d: %v\n", status, id, result.ResponseTime)
 				}
 				
-				time.Sleep(time.Duration(config.Load.DelayBetweenTests) * time.Millisecond)
+				if config.Load.DelayBetweenTests > 0 {
+					time.Sleep(time.Duration(config.Load.DelayBetweenTests) * time.Millisecond)
+				}
 			}
 		}(robotID)
 	}
@@ -1238,24 +1407,23 @@ func main() {
 	percentiles := percentileCalc.Calculate(allResults)
 	
 	if config.Reporting.ShowCharts {
-		dashboard := NewPrettyDashboard(config.Reporting.ChartWidth)
-		dashboard.GenerateTerminalDashboard(allResults, testDuration, percentiles)
+		dashboard := NewDashboard(config.Reporting.ChartWidth)
+		dashboard.GenerateReport(allResults, testDuration, percentiles, sampler.CircuitBreaker.GetState())
 	}
 	
 	if config.Reporting.GenerateHTML {
 		htmlGen := NewHTMLReportGenerator(config)
-		err := htmlGen.Generate(allResults, testDuration, percentiles)
-		if err != nil {
+		if err := htmlGen.Generate(allResults, testDuration, percentiles); err != nil {
 			fmt.Printf("\n❌ Failed to generate HTML report: %v\n", err)
 		} else {
-			fmt.Printf("\n📄 HTML Report saved: %s\n", config.Reporting.HTMLReportFile)
+			fmt.Printf("\n📄 HTML Report: %s\n", config.Reporting.HTMLReportFile)
 		}
 	}
 	
 	if config.Reporting.SaveResults {
 		jsonData, _ := json.MarshalIndent(allResults, "", "  ")
 		os.WriteFile(config.Reporting.ResultsFile, jsonData, 0644)
-		fmt.Printf("💾 JSON Results saved: %s\n", config.Reporting.ResultsFile)
+		fmt.Printf("💾 JSON Results: %s\n", config.Reporting.ResultsFile)
 	}
 	
 	fmt.Println("\n🎉 Test completed!")

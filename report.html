@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>GraphQL Performance Report - Production GraphQL Load Test</title>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { 
+            font-family: 'Segoe UI', system-ui, sans-serif;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            padding: 20px;
+        }
+        .container {
+            max-width: 1400px;
+            margin: 0 auto;
+            background: white;
+            border-radius: 20px;
+            box-shadow: 0 20px 60px rgba(0,0,0,0.3);
+            overflow: hidden;
+        }
+        .header {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            padding: 40px;
+            text-align: center;
+        }
+        .header h1 { font-size: 2.5em; margin-bottom: 10px; }
+        .stats-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+            gap: 20px;
+            padding: 40px;
+            background: #f8f9fa;
+        }
+        .stat-card {
+            background: white;
+            padding: 25px;
+            border-radius: 15px;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.1);
+            transition: transform 0.3s;
+        }
+        .stat-card:hover { transform: translateY(-5px); }
+        .stat-value {
+            font-size: 2.5em;
+            font-weight: bold;
+            color: #667eea;
+            margin: 10px 0;
+        }
+        .stat-label {
+            font-size: 0.9em;
+            color: #666;
+            text-transform: uppercase;
+        }
+        .charts-section { padding: 40px; }
+        .chart-container {
+            margin-bottom: 40px;
+            background: white;
+            padding: 30px;
+            border-radius: 15px;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.1);
+        }
+        .chart-title {
+            font-size: 1.5em;
+            margin-bottom: 20px;
+            color: #333;
+            font-weight: 600;
+        }
+        .percentiles-table {
+            width: 100%;
+            border-collapse: collapse;
+            margin: 20px 0;
+        }
+        .percentiles-table th,
+        .percentiles-table td {
+            padding: 15px;
+            text-align: left;
+            border-bottom: 1px solid #eee;
+        }
+        .percentiles-table th {
+            background: #667eea;
+            color: white;
+            font-weight: 600;
+        }
+        .success { color: #28a745; }
+        .failure { color: #dc3545; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>🚀 Production GraphQL Performance Report</h1>
+            <p>High-performance load testing with circuit breaker and rate limiting</p>
+            <p style="font-size: 0.9em; margin-top: 10px;">Generated: 2025-10-03 08:59:13</p>
+        </div>
+        
+        <div class="stats-grid">
+            <div class="stat-card">
+                <div class="stat-label">Total Tests</div>
+                <div class="stat-value">500</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-label">Pass Rate</div>
+                <div class="stat-value" style="color: #28a745">100.0%%</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-label">Avg Response</div>
+                <div class="stat-value">408.408633ms</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-label">Duration</div>
+                <div class="stat-value">30s</div>
+            </div>
+        </div>
+        
+        <div class="charts-section">
+            <div class="chart-container">
+                <div class="chart-title">📊 Pass/Fail Distribution</div>
+                <canvas id="passFailChart" height="100"></canvas>
+            </div>
+            
+            <div class="chart-container">
+                <div class="chart-title">⏱️ Response Time Trend</div>
+                <canvas id="responseTimeChart" height="100"></canvas>
+            </div>
+            
+            <div class="chart-container">
+                <div class="chart-title">📈 Percentile Analysis</div>
+                <table class="percentiles-table">
+                    <thead><tr><th>Percentile</th><th>Response Time</th></tr></thead>
+                    <tbody>
+                        <tr><td>Minimum</td><td>325.727333ms</td></tr>
+                        <tr><td>P50 (Median)</td><td>388.818375ms</td></tr>
+                        <tr><td>P75</td><td>419.340667ms</td></tr>
+                        <tr><td>P90</td><td>467.860208ms</td></tr>
+                        <tr><td>P95</td><td>500.670667ms</td></tr>
+                        <tr><td>P99</td><td>932.12275ms</td></tr>
+                        <tr><td>Maximum</td><td>1.226479667s</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+    
+    <script>
+        new Chart(document.getElementById('passFailChart'), {
+            type: 'doughnut',
+            data: {
+                labels: ['Passed', 'Failed'],
+                datasets: [{
+                    data: [500, 0],
+                    backgroundColor: ['#28a745', '#dc3545']
+                }]
+            },
+            options: { responsive: true, plugins: { legend: { position: 'bottom' }}}
+        });
+        
+        new Chart(document.getElementById('responseTimeChart'), {
+            type: 'line',
+            data: {
+                labels: Array.from({length: 500}, (_, i) => i + 1),
+                datasets: [{
+                    label: 'Response Time (ms)',
+                    data: [677,376,355,329,333,355,895,462,475,457,1013,972,428,419,420,439,442,477,419,412,393,393,388,379,376,379,394,382,388,396,345,335,337,345,354,364,374,363,385,396,1226,386,379,413,411,404,404,416,404,393,388,407,408,409,389,392,378,390,391,352,344,366,373,356,378,378,373,377,485,385,413,386,389,390,401,390,393,404,383,364,355,334,343,365,362,350,350,361,361,336,337,335,336,349,352,339,351,355,382,370,346,339,339,325,346,345,345,359,357,353,392,408,438,412,415,431,425,446,460,462,475,487,489,484,495,494,482,541,486,491,457,381,380,405,378,385,375,376,399,402,373,366,366,347,395,375,454,384,339,327,334,334,343,339,373,369,380,392,406,391,425,382,348,390,333,356,407,394,435,440,506,514,520,539,502,480,508,509,500,522,477,469,464,420,435,533,423,494,419,433,420,424,426,415,464,392,404,382,398,397,363,368,379,391,425,370,381,421,424,451,397,396,404,401,389,375,360,394,399,347,331,346,403,402,388,407,409,467,463,484,492,502,496,492,458,386,367,336,327,337,326,339,335,346,344,338,346,392,395,395,425,412,401,401,396,385,379,405,411,400,391,395,368,405,388,385,395,334,356,335,335,335,346,355,342,350,447,453,448,459,429,426,415,388,388,393,385,392,396,401,368,366,364,364,359,369,574,362,365,360,380,352,378,391,390,382,397,359,366,377,377,374,365,377,361,342,364,349,350,337,360,343,341,355,351,352,365,381,392,378,370,376,392,424,436,502,426,409,413,982,419,418,419,432,430,426,410,379,360,364,371,372,369,378,372,386,364,364,360,371,390,367,418,384,368,392,378,363,355,347,360,364,374,384,374,386,397,376,379,374,410,418,358,359,385,358,374,380,389,385,383,388,387,440,425,424,407,412,410,416,409,406,399,342,352,333,356,338,339,360,360,368,388,414,425,420,426,422,433,388,911,357,390,469,371,360,367,340,872,347,339,347,375,382,380,393,413,397,388,344,342,359,369,374,393,389,395,385,389,388,394,419,441,434,449,457,477,448,452,999,466,470,440,495,466,443,450,454,454,449,356,378,383,382,372,375,375,365,383,384,411,450,416,922,932,883,408,412,410,439,411,378,415,368,420,406,403,432,409,394],
+                    borderColor: '#667eea',
+                    backgroundColor: 'rgba(102, 126, 234, 0.1)',
+                    tension: 0.4,
+                    fill: true
+                }]
+            },
+            options: {
+                responsive: true,
+                plugins: { legend: { display: false }},
+                scales: {
+                    y: { beginAtZero: true, title: { display: true, text: 'Milliseconds' }},
+                    x: { title: { display: true, text: 'Test Number' }}
+                }
+            }
+        });
+    </script>
+</body>
+</html>

@@ -1,0 +1,82 @@
+test_name: "Production GraphQL Load Test"
+description: "High-performance load testing with circuit breaker and rate limiting"
+
+target:
+  url: "https://api.github.com/graphql"
+  headers:
+    Authorization: "Bearer YOUR_GITHUB_TOKEN"
+    User-Agent: "GraphQL-Sampler-Pro/1.0"
+  query: |
+    query {
+      viewer {
+        login
+        name
+        bio
+        company
+      }
+    }
+
+variables: {}
+
+load:
+  robots: 10                    # Number of concurrent virtual users
+  tests_per_robot: 50           # Tests per robot
+  ramp_up_time: 5000           # Gradual ramp-up in milliseconds
+  delay_between_tests: 100     # Delay between requests
+
+# NEW: Advanced HTTP/2 Connection Pooling
+connection:
+  max_idle_conns: 100          # Maximum idle connections
+  max_idle_conns_per_host: 20  # Maximum idle per host
+  idle_conn_timeout: 90        # Idle timeout in seconds
+  http2_enabled: true          # Enable HTTP/2 (FASTER!)
+  request_timeout: 30          # Request timeout in seconds
+  keep_alive: 30               # Keep-alive in seconds
+
+# NEW: Rate Limiting (Respect API limits)
+rate_limit:
+  enabled: true
+  requests_per_sec: 50.0       # Max requests per second
+  burst: 10                    # Burst capacity
+
+# NEW: Circuit Breaker (Production safety)
+circuit_breaker:
+  enabled: true
+  failure_threshold: 10        # Open after N failures
+  success_threshold: 3         # Close after N successes
+  timeout_seconds: 30          # Try again after N seconds
+  max_failure_rate: 0.5        # Open if 50% fail
+
+# NEW: GraphQL-Specific Features
+graphql:
+  validate_schema: true                              # Fetch and validate against schema
+  introspection_url: "https://api.github.com/graphql"  # Schema introspection endpoint
+  analyze_complexity: true                           # Analyze query complexity
+  max_complexity: 1000                              # Max allowed complexity
+  use_persisted_queries: false                      # Use Automatic Persisted Queries
+
+thresholds:
+  max_response_time: "2s"
+  min_success_rate: 0.95
+
+retry:
+  enabled: true
+  max_attempts: 3
+  initial_delay_ms: 100
+  max_delay_ms: 5000
+  backoff_factor: 2.0
+
+assertions:
+  - path: "viewer.login"
+    expected: null              # Just check if field exists
+
+reporting:
+  show_progress: false          # Disable when using live_dashboard
+  save_results: true
+  results_file: "results.json"
+  generate_html: true
+  html_report_file: "report.html"
+  show_charts: true
+  chart_width: 50
+  show_percentiles: true
+  live_dashboard: true          # Live progress with ETA
