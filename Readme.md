@@ -640,27 +640,6 @@ MIT License - feel free to use this tool in your projects!
 
 ---
 
-## 👤 Author
 
-Created with ❤️ for testing GraphQL APIs efficiently
-
----
-
-## 🙏 Acknowledgments
-
-- Chart.js for beautiful visualizations
-- Go community for excellent tooling
-- Public GraphQL APIs for testing resources
-
----
-
-## 📞 Support
-
-For issues or questions:
-- Open an issue on GitHub
-- Check troubleshooting section above
-- Review example configurations
-
----
 
 **Happy Testing! 🚀**
